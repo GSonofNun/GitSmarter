@@ -16,7 +16,8 @@ GitSmarter is written in C++20 and rendered entirely with Direct2D. It has no ex
 - **Staging and committing** — stage/unstage files, write commits directly to the object database, rename detection with similarity scoring
 - **Diff viewer** — inline and side-by-side modes with syntax highlighting, line numbers, and smooth animated scrolling
 - **Commit history graph** — full history walk with branch lane assignment and colored graph visualization
-- **Fetch / push / pull** — Smart HTTP Protocol v2 implemented from scratch, including pack generation for push and fast-forward pull; runs on a background worker thread with progress UI
+- **Fetch / push / pull** — Smart HTTP Protocol v2 implemented from scratch, including pack generation for push and fast-forward or merge-on-pull when histories diverge; runs on a background worker thread with progress UI
+- **Merge** — real three-way merge with sticky status chrome, continue/abort, Use Ours/Theirs resolve, recursive multi-base (criss-cross), exact-SHA rename conflicts, and D/F handling
 - **Clone** — from the GUI or the command line: `GitSmarter.exe clone <url> <dest>`, with `--headless` for console-only use and `owner/repo` / `gh:owner/repo` URL shorthand
 - **GitHub authentication** — OAuth device flow with tokens stored in the Windows Credential Manager; also reads URL-embedded credentials, `.gitconfig`, and `GH_TOKEN`/`GITHUB_TOKEN`
 - **Stash** — create, apply, pop, drop, and clear stashes
@@ -71,12 +72,12 @@ Design documents and protocol notes live in [`docs/`](docs/), including the [dev
 
 Not implemented yet, in rough priority order:
 
-- Merge (continue/abort UI exists as stubs)
 - Rebase (continue/skip/abort)
-- Cherry-pick (continue/abort)
+- Cherry-pick continue/abort on conflict (one-shot cherry-pick exists)
 - Bisect
 - Diff viewer keyboard scrolling (Page Up/Down, Home/End)
-- Non-fast-forward pull (merge on pull)
+- Conflict region highlighting in the diff viewer (Use Ours / Theirs via file context menu works today)
+- Similarity-based rename detection during merge (exact-SHA rename matrix is implemented)
 
 ## License
 

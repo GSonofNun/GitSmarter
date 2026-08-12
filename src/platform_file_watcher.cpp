@@ -6,6 +6,7 @@
 #include <shobjidl.h>
 #include <ctime>
 #include <cmath>
+#include <atomic>
 
 // Forward declarations for globals defined in platform_window.cpp
 extern HWND g_main_window;
@@ -16,6 +17,10 @@ struct FileWatcherState {
     HANDLE dir_handle = INVALID_HANDLE_VALUE;
     HANDLE shutdown_event = nullptr;
     bool running = false;
+    // Suppress count: >0 means do not PostMessage; pending set if any change seen.
+    // Atomic so worker thread (merge) and watcher thread stay coherent.
+    std::atomic<int> suppress_count{0};
+    std::atomic<bool> pending_while_suppressed{false};
 };
 
 static FileWatcherState g_file_watcher = {};
@@ -120,7 +125,11 @@ static DWORD WINAPI file_watcher_thread_proc(LPVOID param) {
                 }
 
                 if (should_notify) {
-                    PostMessage(hwnd, WM_FILE_CHANGED, 0, 0);
+                    if (g_file_watcher.suppress_count.load(std::memory_order_acquire) > 0) {
+                        g_file_watcher.pending_while_suppressed.store(true, std::memory_order_release);
+                    } else {
+                        PostMessage(hwnd, WM_FILE_CHANGED, 0, 0);
+                    }
                 }
             }
             ResetEvent(overlapped.hEvent);
@@ -212,4 +221,28 @@ void file_watcher_stop() {
 // Check if file watcher is currently running
 bool file_watcher_is_running() {
     return g_file_watcher.running;
+}
+
+void file_watcher_suppress() {
+    g_file_watcher.suppress_count.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void file_watcher_resume() {
+    int prev = g_file_watcher.suppress_count.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev <= 1) {
+        // Clamp at zero if over-resumed
+        if (prev <= 0) {
+            g_file_watcher.suppress_count.store(0, std::memory_order_release);
+        }
+        // Flush coalesced notification once fully resumed
+        if (g_file_watcher.pending_while_suppressed.exchange(false, std::memory_order_acq_rel)) {
+            if (g_main_window) {
+                PostMessage(g_main_window, WM_FILE_CHANGED, 0, 0);
+            }
+        }
+    }
+}
+
+bool file_watcher_is_suppressed() {
+    return g_file_watcher.suppress_count.load(std::memory_order_acquire) > 0;
 }

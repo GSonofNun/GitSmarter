@@ -19,6 +19,8 @@
 #include "git/git_commit.cpp"
 #include "git/git_repo.cpp"
 #include "git/git_checkout.cpp"
+#include "git/git_merge.cpp"
+#include "git/git_merge_ops.cpp"
 #include "git/git_clone.cpp"
 #include "network.cpp"
 #include "settings.cpp"

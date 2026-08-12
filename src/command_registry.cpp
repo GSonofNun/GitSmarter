@@ -68,7 +68,20 @@ static bool can_unstage_all() {
 }
 
 static bool can_commit() {
-    return has_staged_files() && is_not_busy();
+    if (!is_repo_open() || !is_not_busy()) return false;
+    if (git_merge_in_progress(&g_repo)) {
+        return git_merge_apply_complete(&g_repo) && git_merge_conflict_count(&g_repo) == 0;
+    }
+    return has_staged_files();
+}
+
+static bool can_merge_continue() {
+    return is_repo_open() && is_not_busy() &&
+           git_merge_in_progress(&g_repo) && git_merge_apply_complete(&g_repo);
+}
+
+static bool can_merge_abort() {
+    return is_repo_open() && is_not_busy() && git_merge_in_progress(&g_repo);
 }
 
 static bool can_fetch() {
@@ -80,11 +93,21 @@ static bool can_push() {
 }
 
 static bool can_pull() {
-    return is_repo_open() && is_not_busy();
+    return is_repo_open() && is_not_busy() && !git_merge_in_progress(&g_repo);
 }
 
 static bool can_discard_all() {
-    return has_unstaged_files() && is_not_busy();
+    return has_unstaged_files() && is_not_busy() && !git_merge_in_progress(&g_repo);
+}
+
+static bool can_switch_branch() {
+    return is_repo_open() && is_not_busy() && !git_merge_in_progress(&g_repo);
+}
+
+static bool can_merge() {
+    // Start a new merge — blocked if already merging or busy
+    return is_repo_open() && is_not_busy() && !git_merge_in_progress(&g_repo) &&
+           !g_repo.head_detached;
 }
 
 static bool is_head_detached() {
@@ -111,6 +134,9 @@ extern void cmd_stash_pop();
 extern void cmd_create_branch();
 extern void cmd_switch_branch();
 extern void cmd_discard_all();
+extern void cmd_merge_continue();
+extern void cmd_merge_abort();
+extern void cmd_merge();
 extern void cmd_focus_sidebar();
 extern void cmd_focus_diff();
 extern void cmd_search_commits();
@@ -220,7 +246,7 @@ static const PaletteCommand g_commands[] = {
         L"Switch Branch",
         PaletteCategory::Git,
         nullptr,
-        is_repo_open,
+        can_switch_branch,
         cmd_switch_branch,
         true,
         L"Search branches..."
@@ -246,6 +272,36 @@ static const PaletteCommand g_commands[] = {
         cmd_create_branch_from_head,
         true,
         L"Enter branch name..."
+    },
+    {
+        "git.merge",
+        L"Merge Branch into Current...",
+        PaletteCategory::Git,
+        nullptr,
+        can_merge,
+        cmd_merge,
+        true,
+        L"Branch to merge..."
+    },
+    {
+        "git.mergeContinue",
+        L"Continue Merge",
+        PaletteCategory::Git,
+        nullptr,
+        can_merge_continue,
+        cmd_merge_continue,
+        false,
+        nullptr
+    },
+    {
+        "git.mergeAbort",
+        L"Abort Merge",
+        PaletteCategory::Git,
+        nullptr,
+        can_merge_abort,
+        cmd_merge_abort,
+        false,
+        nullptr
     },
 
     // Navigation
@@ -301,6 +357,10 @@ static const CommandAlias g_aliases[] = {
     { "br", "git.createBranch" },
     { "stash", "git.stash" },
     { "pop", "git.stashPop" },
+    { "merge", "git.merge" },
+    { "m", "git.merge" },
+    { "continue", "git.mergeContinue" },
+    { "abort", "git.mergeAbort" },
 };
 
 static constexpr size_t g_alias_count = sizeof(g_aliases) / sizeof(g_aliases[0]);

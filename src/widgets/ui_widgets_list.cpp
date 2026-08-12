@@ -34,7 +34,7 @@
 struct FileList;
 
 // File status enum (mirrors platform.cpp FileStatus)
-enum class FileListItemStatus { Modified, Added, Deleted, Renamed, Untracked };
+enum class FileListItemStatus { Modified, Added, Deleted, Renamed, Untracked, Unmerged };
 
 // External functions from platform.cpp (for file icons and text layout)
 extern ID2D1Bitmap* get_file_icon(const wchar_t* filename);
@@ -50,6 +50,7 @@ static uint32_t file_list_get_status_color(FileListItemStatus status) {
         case FileListItemStatus::Deleted:   return Theme::STATUS_DELETED;
         case FileListItemStatus::Renamed:   return Theme::STATUS_RENAMED;
         case FileListItemStatus::Untracked: return Theme::STATUS_ADDED;
+        case FileListItemStatus::Unmerged:  return Theme::STATUS_DELETED;  // danger red
         default:                            return Theme::TEXT_MUTED;
     }
 }
@@ -62,6 +63,7 @@ static wchar_t file_list_get_status_char(FileListItemStatus status) {
         case FileListItemStatus::Deleted:   return L'D';
         case FileListItemStatus::Renamed:   return L'R';
         case FileListItemStatus::Untracked: return L'?';
+        case FileListItemStatus::Unmerged:  return L'U';
         default:                            return L' ';
     }
 }

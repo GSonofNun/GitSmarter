@@ -58,6 +58,7 @@ constexpr UINT WM_PULL_COMPLETE = WM_USER + 102;
 constexpr UINT WM_AUTH_COMPLETE = WM_USER + 103;
 constexpr UINT WM_CHECKOUT_COMPLETE = WM_USER + 104;
 constexpr UINT WM_CLONE_COMPLETE = WM_USER + 106;
+constexpr UINT WM_MERGE_COMPLETE = WM_USER + 107;
 
 // Timer IDs and intervals are centralized in app.h - see Timer ID Allocation Table
 
@@ -377,7 +378,7 @@ enum class ScrollbarHit {
 };
 
 // Sidebar types and state
-enum class FileStatus { Modified, Added, Deleted, Renamed, Untracked };
+enum class FileStatus { Modified, Added, Deleted, Renamed, Untracked, Unmerged };
 
 struct SidebarFile {
     wchar_t filename[256];       // Just the filename
@@ -517,8 +518,37 @@ struct StatusBarState {
     wchar_t branch_name[256] = L"";
     wchar_t last_fetch[64] = L"Never fetched";
     BranchSyncStatus sync_status = {};  // Ahead/behind indicators
+    // Sticky merge chrome (re-eval on refresh + open)
+    bool merge_active = false;
+    bool merge_apply_complete = true;
+    size_t merge_conflict_count = 0;
+    wchar_t merge_status_text[128] = L"";
 };
 static StatusBarState g_status_bar = {};
+
+// Recompute sticky merge status from MERGE_HEAD / index (call after status refresh / open)
+static void status_bar_refresh_merge_state() {
+    g_status_bar.merge_active = false;
+    g_status_bar.merge_apply_complete = true;
+    g_status_bar.merge_conflict_count = 0;
+    g_status_bar.merge_status_text[0] = L'\0';
+    if (!g_repo.is_valid || !git_merge_in_progress(&g_repo)) return;
+
+    g_status_bar.merge_active = true;
+    g_status_bar.merge_apply_complete = git_merge_apply_complete(&g_repo);
+    g_status_bar.merge_conflict_count = git_merge_conflict_count(&g_repo);
+
+    if (!g_status_bar.merge_apply_complete) {
+        wcscpy_s(g_status_bar.merge_status_text,
+                 L"Merging \u00b7 interrupted \u2014 abort to recover");
+    } else if (g_status_bar.merge_conflict_count > 0) {
+        swprintf_s(g_status_bar.merge_status_text, L"Merging \u00b7 %zu conflict%s",
+                   g_status_bar.merge_conflict_count,
+                   g_status_bar.merge_conflict_count == 1 ? L"" : L"s");
+    } else {
+        wcscpy_s(g_status_bar.merge_status_text, L"Merging \u00b7 ready to continue");
+    }
+}
 
 // Diff viewer state
 struct DiffViewerState {
@@ -742,6 +772,15 @@ static void handle_branch_checkout(HWND hwnd, const GitRef* ref);
 // Handle branch checkout from sidebar double-click
 static void handle_branch_checkout(HWND hwnd, const GitRef* ref) {
     if (!ref) return;
+
+    // Block branch switch during merge — would trash merge state
+    if (git_merge_in_progress(&g_repo)) {
+        MessageBoxW(hwnd,
+            L"Cannot switch branches while a merge is in progress.\n\n"
+            L"Finish the merge (Continue) or Abort Merge first.",
+            L"Merge in Progress", MB_OK | MB_ICONWARNING);
+        return;
+    }
 
     // 1. Check if already on this branch (no-op)
     if (ref->type == GitRef::Type::Local) {
@@ -982,6 +1021,14 @@ void platform_cleanup() {
         RepoLockGuard lock;
         git_repo_close(&g_repo);
     }
+
+    // Destroy all widgets allocated from the arena. This is critical for TSF
+    // cleanup: TextInput widgets own TsfTextStore objects (ITfDocumentMgr /
+    // ITfContext). These must be Popped and Released *while* the TSF thread
+    // manager is still active. tsf_cleanup() (Deactivate) is called later from
+    // the message loop exit path. Destroying here ensures ~TsfTextStore runs
+    // at the right time instead of during atexit after Deactivate.
+    g_widget_arena.destroy();
 }
 
 // Apply DWM effects (rounded corners, shadow)
@@ -1836,6 +1883,7 @@ static void tooltip_update_hover(int file_index, bool is_staged, int branch_node
                     case FileStatus::Deleted: status_text = L"Deleted"; break;
                     case FileStatus::Renamed: status_text = L"Renamed"; break;
                     case FileStatus::Untracked: status_text = L"Untracked"; break;
+                    case FileStatus::Unmerged: status_text = L"Unmerged"; break;
                 }
 
                 swprintf_s(g_tooltip.text, L"%s\n%s • +%d -%d",
@@ -1936,6 +1984,7 @@ static FileStatus map_git_status(GitFileStatus git_status) {
         case GitFileStatus::Deleted: return FileStatus::Deleted;
         case GitFileStatus::Renamed: return FileStatus::Renamed;
         case GitFileStatus::Untracked: return FileStatus::Untracked;
+        case GitFileStatus::Unmerged: return FileStatus::Unmerged;
         default: return FileStatus::Modified;
     }
 }
@@ -2023,10 +2072,26 @@ static void sidebar_load_status() {
             status.staged_count, status.unstaged_count, SidebarState::MAX_SIDEBAR_FILES);
     }
 
+    // Pin Unmerged conflicts at top of CHANGES so they are never buried
+    {
+        size_t u = 0;
+        for (size_t i = 0; i < g_sidebar.changed_count; i++) {
+            if (g_sidebar.changed_files[i].status == FileStatus::Unmerged) {
+                if (i != u) {
+                    SidebarFile tmp = g_sidebar.changed_files[u];
+                    g_sidebar.changed_files[u] = g_sidebar.changed_files[i];
+                    g_sidebar.changed_files[i] = tmp;
+                }
+                u++;
+            }
+        }
+    }
+
     LOG("sidebar_load_status() - Copied to sidebar: staged=%zu, changed=%zu",
         g_sidebar.staged_count, g_sidebar.changed_count);
 
     git_status_free(&status);
+    status_bar_refresh_merge_state();
 }
 
 // Reload branches from repository and rebuild tree
@@ -2383,10 +2448,19 @@ static void file_ctx_explorer(MenuItem* item, void* user_data);
 static void file_ctx_copy_path(MenuItem* item, void* user_data);
 static void file_ctx_copy_abs_path(MenuItem* item, void* user_data);
 
+// Forward decls for merge resolve context actions
+static void file_ctx_use_ours(MenuItem* item, void* user_data);
+static void file_ctx_use_theirs(MenuItem* item, void* user_data);
+static void file_ctx_mark_resolved(MenuItem* item, void* user_data);
+
 // Menu items for Changed Files context menu
 static MenuItem g_changed_files_menu[] = {
     { MenuItemType::Regular, L"Stage File", L"Enter", nullptr, 0, false, true, file_ctx_stage, nullptr },
     { MenuItemType::Regular, L"Stage All", L"Ctrl+A", nullptr, 0, false, true, file_ctx_stage_all, nullptr },
+    { MenuItemType::Separator, nullptr, nullptr, nullptr, 0, false, true, nullptr, nullptr },
+    { MenuItemType::Regular, L"Use Ours", nullptr, nullptr, 0, false, true, file_ctx_use_ours, nullptr },
+    { MenuItemType::Regular, L"Use Theirs", nullptr, nullptr, 0, false, true, file_ctx_use_theirs, nullptr },
+    { MenuItemType::Regular, L"Mark Resolved", nullptr, nullptr, 0, false, true, file_ctx_mark_resolved, nullptr },
     { MenuItemType::Separator, nullptr, nullptr, nullptr, 0, false, true, nullptr, nullptr },
     { MenuItemType::Regular, L"Discard Changes", nullptr, nullptr, 0, false, true, file_ctx_discard, nullptr },
     { MenuItemType::Regular, L"Discard All Changes", nullptr, nullptr, 0, false, true, file_ctx_discard_all, nullptr },
@@ -2482,10 +2556,76 @@ static void file_ctx_unstage_all(MenuItem* item, void* user_data) {
 }
 
 // Discard changes callback (with confirmation)
+static void file_ctx_use_ours(MenuItem* item, void* user_data) {
+    (void)item; (void)user_data;
+    SidebarFile* file = file_ctx_get_file();
+    if (!file || g_file_context.is_staged) return;
+    char path_utf8[512];
+    WideCharToMultiByte(CP_UTF8, 0, file->full_path, -1, path_utf8, sizeof(path_utf8), nullptr, nullptr);
+    RepoLockGuard lock;
+    if (git_merge_resolve_stage(&g_repo, path_utf8, 2)) {
+        sidebar_load_status();
+        sidebar_file_list_widgets_update();
+    } else {
+        MessageBoxW(g_main_window, L"Could not resolve with ours (stage 2).",
+                    L"Resolve", MB_OK | MB_ICONERROR);
+    }
+    InvalidateRect(g_main_window, nullptr, FALSE);
+}
+
+static void file_ctx_use_theirs(MenuItem* item, void* user_data) {
+    (void)item; (void)user_data;
+    SidebarFile* file = file_ctx_get_file();
+    if (!file || g_file_context.is_staged) return;
+    char path_utf8[512];
+    WideCharToMultiByte(CP_UTF8, 0, file->full_path, -1, path_utf8, sizeof(path_utf8), nullptr, nullptr);
+    RepoLockGuard lock;
+    if (git_merge_resolve_stage(&g_repo, path_utf8, 3)) {
+        sidebar_load_status();
+        sidebar_file_list_widgets_update();
+    } else {
+        MessageBoxW(g_main_window, L"Could not resolve with theirs (stage 3).",
+                    L"Resolve", MB_OK | MB_ICONERROR);
+    }
+    InvalidateRect(g_main_window, nullptr, FALSE);
+}
+
+static void file_ctx_mark_resolved(MenuItem* item, void* user_data) {
+    (void)item; (void)user_data;
+    SidebarFile* file = file_ctx_get_file();
+    if (!file || g_file_context.is_staged) return;
+    char path_utf8[512];
+    WideCharToMultiByte(CP_UTF8, 0, file->full_path, -1, path_utf8, sizeof(path_utf8), nullptr, nullptr);
+    RepoLockGuard lock;
+    // Stage current worktree content (after user edits markers)
+    if (git_merge_resolve_mark(&g_repo, path_utf8)) {
+        sidebar_load_status();
+        sidebar_file_list_widgets_update();
+    } else {
+        MessageBoxW(g_main_window,
+            L"Could not mark resolved.\n\n"
+            L"Edit the file, remove conflict markers, then try again.\n"
+            L"If the file was deleted, use stage/delete resolution.",
+            L"Mark Resolved", MB_OK | MB_ICONERROR);
+    }
+    InvalidateRect(g_main_window, nullptr, FALSE);
+}
+
 static void file_ctx_discard(MenuItem* item, void* user_data) {
     (void)item; (void)user_data;
     SidebarFile* file = file_ctx_get_file();
     if (!file || g_file_context.is_staged) return;
+
+    // Never discard conflicted paths — would trash merge markers / stages
+    if (file->status == FileStatus::Unmerged || git_merge_in_progress(&g_repo)) {
+        if (file->status == FileStatus::Unmerged) {
+            MessageBoxW(g_main_window,
+                L"This file has merge conflicts.\n\n"
+                L"Use \"Use Ours\", \"Use Theirs\", or \"Mark Resolved\" instead of Discard.",
+                L"Merge Conflict", MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
 
     wchar_t confirm_msg[512];
     swprintf_s(confirm_msg, L"Discard changes to '%s'?\n\nThis cannot be undone.", file->filename);
@@ -2511,6 +2651,14 @@ static void file_ctx_discard_all(MenuItem* item, void* user_data) {
     (void)item; (void)user_data;
     if (g_sidebar.changed_count == 0) return;
 
+    if (git_merge_in_progress(&g_repo)) {
+        MessageBoxW(g_main_window,
+            L"Cannot discard all changes while a merge is in progress.\n\n"
+            L"Resolve conflicts or Abort Merge instead.",
+            L"Merge in Progress", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
     wchar_t confirm_msg[256];
     swprintf_s(confirm_msg, L"Discard ALL changes to %zu file(s)?\n\nThis cannot be undone.",
                g_sidebar.changed_count);
@@ -2522,6 +2670,7 @@ static void file_ctx_discard_all(MenuItem* item, void* user_data) {
         RepoLockGuard lock;
         bool any_discarded = false;
         for (size_t i = 0; i < g_sidebar.changed_count; i++) {
+            if (g_sidebar.changed_files[i].status == FileStatus::Unmerged) continue;
             char path_utf8[512];
             WideCharToMultiByte(CP_UTF8, 0, g_sidebar.changed_files[i].full_path, -1,
                                path_utf8, sizeof(path_utf8), nullptr, nullptr);
@@ -2626,6 +2775,17 @@ static void file_ctx_show_changed_menu(int file_index, float client_x, float cli
     g_file_context.file_index = file_index;
     g_file_context.is_staged = false;
 
+    // Enable resolve actions only for unmerged (conflict) paths
+    bool is_unmerged = false;
+    if (file_index >= 0 && static_cast<size_t>(file_index) < g_sidebar.changed_count) {
+        is_unmerged = (g_sidebar.changed_files[file_index].status == FileStatus::Unmerged);
+    }
+    g_changed_files_menu[3].enabled = is_unmerged;  // Use Ours
+    g_changed_files_menu[4].enabled = is_unmerged;  // Use Theirs
+    g_changed_files_menu[5].enabled = is_unmerged;  // Mark Resolved
+    g_changed_files_menu[7].enabled = !is_unmerged; // Discard (blocked on conflicts)
+    g_changed_files_menu[8].enabled = !git_merge_in_progress(&g_repo); // Discard All
+
     context_menu_show(client_x, client_y, g_changed_files_menu,
                       sizeof(g_changed_files_menu) / sizeof(g_changed_files_menu[0]));
 }
@@ -2661,6 +2821,7 @@ static struct {
 
 // Forward declarations for branch context menu callbacks
 static void branch_ctx_checkout(MenuItem* item, void* user_data);
+static void branch_ctx_merge_into_current(MenuItem* item, void* user_data);
 static void branch_ctx_rename(MenuItem* item, void* user_data);
 static void branch_ctx_delete(MenuItem* item, void* user_data);
 static void branch_ctx_create_from(MenuItem* item, void* user_data);
@@ -2669,6 +2830,7 @@ static void branch_ctx_copy_name(MenuItem* item, void* user_data);
 // Local branch menu items
 static MenuItem g_local_branch_menu[] = {
     { MenuItemType::Regular, L"Checkout", nullptr, nullptr, 0, false, true, branch_ctx_checkout, nullptr },
+    { MenuItemType::Regular, L"Merge into Current...", nullptr, nullptr, 0, false, true, branch_ctx_merge_into_current, nullptr },
     { MenuItemType::Separator, nullptr, nullptr, nullptr, 0, false, true, nullptr, nullptr },
     { MenuItemType::Regular, L"Rename branch...", nullptr, nullptr, 0, false, true, branch_ctx_rename, nullptr },
     { MenuItemType::Regular, L"Delete branch", nullptr, nullptr, 0, false, false, branch_ctx_delete, nullptr },
@@ -2680,6 +2842,7 @@ static MenuItem g_local_branch_menu[] = {
 // Remote branch menu items
 static MenuItem g_remote_branch_menu[] = {
     { MenuItemType::Regular, L"Checkout as new local branch", nullptr, nullptr, 0, false, true, branch_ctx_checkout, nullptr },
+    { MenuItemType::Regular, L"Merge into Current...", nullptr, nullptr, 0, false, true, branch_ctx_merge_into_current, nullptr },
     { MenuItemType::Separator, nullptr, nullptr, nullptr, 0, false, true, nullptr, nullptr },
     { MenuItemType::Regular, L"Copy branch name", L"Ctrl+C", nullptr, 0, false, true, branch_ctx_copy_name, nullptr },
 };
@@ -2691,6 +2854,52 @@ static void branch_ctx_checkout(MenuItem* item, void* user_data) {
 
     // Use existing checkout function
     checkout_branch_by_ref_index(g_main_window, g_branch_context.git_ref_index);
+}
+
+static void branch_ctx_merge_into_current(MenuItem* item, void* user_data) {
+    (void)item; (void)user_data;
+    if (g_branch_context.git_ref_index < 0) return;
+    if (worker_is_busy()) {
+        MessageBoxW(g_main_window, L"Another operation is in progress.", L"Merge",
+                    MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (git_merge_in_progress(&g_repo)) {
+        MessageBoxW(g_main_window,
+            L"A merge is already in progress.\n\nContinue or Abort first.",
+            L"Merge", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (g_branch_context.is_current) {
+        MessageBoxW(g_main_window, L"Cannot merge the current branch into itself.",
+                    L"Merge", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if (g_branch_context.git_ref_index >= static_cast<int>(g_sidebar.branch_count)) return;
+
+    const GitRef& ref = g_sidebar.branches[g_branch_context.git_ref_index];
+    wchar_t name_w[128];
+    wchar_t sha_w[16];
+    MultiByteToWideChar(CP_UTF8, 0, g_branch_context.branch_name, -1, name_w, 128);
+    MultiByteToWideChar(CP_UTF8, 0, ref.sha, 7, sha_w, 16);
+    sha_w[7] = L'\0';
+
+    wchar_t msg[384];
+    swprintf_s(msg,
+        L"Merge branch '%s' (%s) into the current branch?\n\n"
+        L"This creates a merge commit if histories have diverged,\n"
+        L"or fast-forwards when possible.",
+        name_w, sha_w);
+
+    if (MessageBoxW(g_main_window, msg, L"Merge into Current",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+
+    if (!worker_start_async_merge(ref.sha, g_branch_context.branch_name, false)) {
+        MessageBoxW(g_main_window, L"Failed to start merge.", L"Merge Error",
+                    MB_OK | MB_ICONERROR);
+    }
 }
 
 static void branch_ctx_rename(MenuItem* item, void* user_data) {
@@ -2796,14 +3005,19 @@ static void branch_ctx_show_menu(int git_ref_index, bool is_remote, const char* 
         g_branch_context.is_current = (strcmp(full_ref_name, g_repo.head_ref) == 0);
     }
 
-    // Disable checkout/delete if this is current branch
+    // Disable checkout/delete/merge if this is current branch or merge in progress
+    const bool merging = git_merge_in_progress(&g_repo);
     if (g_branch_context.is_current) {
         g_local_branch_menu[0].enabled = false;  // Checkout
-        g_local_branch_menu[3].enabled = false;  // Delete
+        g_local_branch_menu[1].enabled = false;  // Merge into Current
+        g_local_branch_menu[4].enabled = false;  // Delete
     } else {
-        g_local_branch_menu[0].enabled = true;
-        g_local_branch_menu[3].enabled = true;   // Delete enabled when not current branch
+        g_local_branch_menu[0].enabled = !merging;  // Checkout blocked during merge
+        g_local_branch_menu[1].enabled = !merging;  // Merge into Current
+        g_local_branch_menu[4].enabled = true;      // Delete
     }
+    g_remote_branch_menu[0].enabled = !merging;
+    g_remote_branch_menu[1].enabled = !merging && !g_branch_context.is_current;
 
     if (is_remote) {
         context_menu_show(client_x, client_y, g_remote_branch_menu,
@@ -4148,6 +4362,7 @@ struct StatusBarWidget {
 
     // State
     bool operation_in_progress = false;
+    bool merge_mode = false;
 
     // Static text buffers
     wchar_t branch_text[256] = {};
@@ -4158,6 +4373,7 @@ struct StatusBarWidget {
 
     void update_normal_mode() {
         operation_in_progress = false;
+        merge_mode = false;
 
         // Update branch name
         wcscpy_s(branch_text, g_status_bar.branch_name);
@@ -4185,6 +4401,8 @@ struct StatusBarWidget {
 
         // Hide progress section
         progress_section->flags &= ~WidgetFlags::Visible;
+        if (progress_bar) progress_bar->flags |= WidgetFlags::Visible;
+        if (bytes_label) bytes_label->flags |= WidgetFlags::Visible;
 
         // Show normal labels
         branch_label->flags |= WidgetFlags::Visible;
@@ -4192,19 +4410,48 @@ struct StatusBarWidget {
         fetch_label->flags |= WidgetFlags::Visible;
     }
 
+    // Sticky merge chrome (third mode): not transient progress
+    void update_merge_mode(const wchar_t* status) {
+        operation_in_progress = false;
+        merge_mode = true;
+
+        wcscpy_s(branch_text, g_status_bar.branch_name);
+        branch_label->text = branch_text;
+        branch_label->flags |= WidgetFlags::Visible;
+
+        wcscpy_s(phase_text, status ? status : L"Merging");
+        phase_label->text = phase_text;
+
+        // Show center text only — no progress bar during sticky merge
+        progress_section->flags |= WidgetFlags::Visible;
+        if (progress_bar) progress_bar->flags &= ~WidgetFlags::Visible;
+        if (bytes_label) bytes_label->flags &= ~WidgetFlags::Visible;
+
+        // Hide sync; keep fetch for orientation
+        sync_label->flags &= ~WidgetFlags::Visible;
+        wcscpy_s(fetch_text, g_status_bar.last_fetch);
+        fetch_label->text = fetch_text;
+        fetch_label->flags |= WidgetFlags::Visible;
+    }
+
     void update_progress_mode(const wchar_t* phase, float progress, bool indeterminate, uint64_t bytes) {
         operation_in_progress = true;
+        merge_mode = false;
 
         // Update phase text
         wcscpy_s(phase_text, phase);
         phase_label->text = phase_text;
 
         // Update progress bar
-        if (indeterminate) {
-            progress_bar->set_indeterminate(true);
-        } else {
-            progress_bar->set_progress(progress);
+        if (progress_bar) {
+            progress_bar->flags |= WidgetFlags::Visible;
+            if (indeterminate) {
+                progress_bar->set_indeterminate(true);
+            } else {
+                progress_bar->set_progress(progress);
+            }
         }
+        if (bytes_label) bytes_label->flags |= WidgetFlags::Visible;
 
         // Update bytes text
         format_bytes(bytes, bytes_text, 64);
@@ -4332,8 +4579,9 @@ static void status_bar_widget_update() {
     bool push_in_progress = (job_type == WorkerJobType::Push);
     bool pull_in_progress = (job_type == WorkerJobType::Pull);
     bool checkout_in_progress = (job_type == WorkerJobType::Checkout);
+    bool merge_job_in_progress = (job_type == WorkerJobType::Merge);
 
-    if (fetch_in_progress || push_in_progress || pull_in_progress || checkout_in_progress) {
+    if (fetch_in_progress || push_in_progress || pull_in_progress || checkout_in_progress || merge_job_in_progress) {
         // === PROGRESS MODE ===
         const wchar_t* phase_text = L"";
         uint64_t objects_done = 0;
@@ -4383,6 +4631,27 @@ static void status_bar_widget_update() {
 
             phase_text = get_pull_phase_name(phase);
             is_indeterminate = (phase == PullPhase::Fetching);
+        } else if (merge_job_in_progress) {
+            const MergeProgress* progress = worker_get_merge_progress();
+            MergePhase phase;
+            uint32_t gen;
+            do {
+                gen = progress->generation.load();
+                phase = progress->phase.load();
+                objects_done = progress->files_done.load();
+                objects_total = progress->files_total.load();
+            } while (gen != progress->generation.load());
+            switch (phase) {
+                case MergePhase::Preparing:       phase_text = L"Preparing merge..."; break;
+                case MergePhase::FindingBase:     phase_text = L"Finding merge base..."; break;
+                case MergePhase::MergingTrees:    phase_text = L"Merging trees..."; break;
+                case MergePhase::WritingIndex:    phase_text = L"Writing index..."; break;
+                case MergePhase::WritingWorktree: phase_text = L"Updating worktree..."; break;
+                case MergePhase::CreatingCommit:  phase_text = L"Creating merge commit..."; break;
+                case MergePhase::Complete:        phase_text = L"Merge complete"; break;
+                default:                         phase_text = L"Merging..."; break;
+            }
+            is_indeterminate = (objects_total == 0);
         } else {
             const CheckoutProgress* progress = worker_get_checkout_progress();
             CheckoutPhase phase;
@@ -4414,6 +4683,9 @@ static void status_bar_widget_update() {
         }
 
         g_status_bar_widget->update_progress_mode(phase_text, progress, is_indeterminate, bytes_count);
+    } else if (g_status_bar.merge_active && g_status_bar.merge_status_text[0]) {
+        // === STICKY MERGE MODE (third mode) ===
+        g_status_bar_widget->update_merge_mode(g_status_bar.merge_status_text);
     } else {
         // === NORMAL MODE ===
         g_status_bar_widget->update_normal_mode();
@@ -5000,6 +5272,7 @@ static FileListItemStatus convert_file_status(FileStatus status) {
         case FileStatus::Deleted:   return FileListItemStatus::Deleted;
         case FileStatus::Renamed:   return FileListItemStatus::Renamed;
         case FileStatus::Untracked: return FileListItemStatus::Untracked;
+        case FileStatus::Unmerged:  return FileListItemStatus::Unmerged;
         default:                    return FileListItemStatus::Modified;
     }
 }
@@ -5340,11 +5613,21 @@ static void sidebar_file_list_widgets_update() {
         }
     }
 
-    // Update changed header (always visible)
+    // Update changed header (always visible). During merge, highlight conflicts in title.
     if (g_file_list_widgets.changed_header) {
+        size_t unmerged_n = 0;
+        for (size_t i = 0; i < g_sidebar.changed_count; i++) {
+            if (g_sidebar.changed_files[i].status == FileStatus::Unmerged) unmerged_n++;
+        }
+        if (unmerged_n > 0) {
+            g_file_list_widgets.changed_header->title = L"UNMERGED / CHANGES";
+        } else {
+            g_file_list_widgets.changed_header->title = L"CHANGES";
+        }
         g_file_list_widgets.changed_header->set_count(g_sidebar.changed_count);
         g_file_list_widgets.changed_header->set_collapsed(g_sidebar.changed_collapsed);
         g_file_list_widgets.changed_header->flags |= WidgetFlags::Visible;
+        g_file_list_widgets.changed_header->set_dirty();
     }
 
     // Update changed list visibility/collapse
@@ -5505,6 +5788,15 @@ static void on_changed_file_discard(FileList* list, int index, void* user_data) 
     // Discard changes to file
     if (index >= 0 && static_cast<size_t>(index) < g_sidebar.changed_count) {
         SidebarFile* file = &g_sidebar.changed_files[index];
+
+        if (file->status == FileStatus::Unmerged) {
+            MessageBoxW(g_main_window,
+                L"This file has merge conflicts.\n\n"
+                L"Use the context menu: Use Ours / Use Theirs / Mark Resolved.",
+                L"Merge Conflict", MB_OK | MB_ICONWARNING);
+            InvalidateRect(g_main_window, nullptr, FALSE);
+            return;
+        }
 
         // Show confirmation dialog
         wchar_t confirm_msg[512];
@@ -6876,7 +7168,7 @@ static LRESULT handle_wm_timer(HWND hwnd, WPARAM wParam, LPARAM lParam) {
     }
     if (wParam == FETCH_PROGRESS_TIMER_ID || wParam == PUSH_PROGRESS_TIMER_ID ||
         wParam == PULL_PROGRESS_TIMER_ID || wParam == CHECKOUT_PROGRESS_TIMER_ID ||
-        wParam == CLONE_PROGRESS_TIMER_ID) {
+        wParam == CLONE_PROGRESS_TIMER_ID || wParam == MERGE_PROGRESS_TIMER_ID) {
         // Update progress UI - trigger a repaint to show status bar updates
         if (wParam == CLONE_PROGRESS_TIMER_ID) {
             // Update clone dialog progress (on Welcome screen, status bar isn't visible)
@@ -7277,10 +7569,31 @@ static LRESULT handle_wm_pull_complete(HWND hwnd, WPARAM wParam, LPARAM lParam) 
             MultiByteToWideChar(CP_UTF8, 0, pull_result.error_message, -1, error_wide, 256);
 
             if (pull_phase == PullPhase::NotFastForward) {
+                // Offer merge of remote tip (stored in pull_result.new_sha)
+                wchar_t tip_short[16] = {};
+                if (pull_result.new_sha[0]) {
+                    MultiByteToWideChar(CP_UTF8, 0, pull_result.new_sha, 7, tip_short, 16);
+                    tip_short[7] = L'\0';
+                }
                 swprintf_s(msg,
-                    L"Cannot fast-forward pull.\n\n"
-                    L"Your branch has local commits that are not on the remote.\n"
-                    L"Push your changes first, or create a merge commit manually.");
+                    L"Cannot fast-forward pull — your branch and the remote have diverged.\n\n"
+                    L"Fetch completed. Merge remote tip%s%s into the current branch?\n\n"
+                    L"(Choose No to leave the repository as-is.)",
+                    tip_short[0] ? L" " : L"",
+                    tip_short[0] ? tip_short : L"");
+                int choice = MessageBoxW(hwnd, msg, L"Pull — Merge Required",
+                                         MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1);
+                if (choice == IDYES && pull_result.new_sha[0] && !worker_is_busy()) {
+                    // Label as origin/<branch> for MERGE_MSG / markers
+                    char label[128];
+                    snprintf(label, sizeof(label), "origin/%s", g_repo.head_ref);
+                    if (!worker_start_async_merge(pull_result.new_sha, label, false)) {
+                        MessageBoxW(hwnd, L"Failed to start merge of remote branch.",
+                                    L"Merge Error", MB_OK | MB_ICONERROR);
+                    }
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
             } else if (pull_phase == PullPhase::DirtyWorkdir) {
                 swprintf_s(msg,
                     L"Cannot pull with uncommitted changes.\n\n"
@@ -7292,6 +7605,48 @@ static LRESULT handle_wm_pull_complete(HWND hwnd, WPARAM wParam, LPARAM lParam) 
         }
     }
 
+    InvalidateRect(hwnd, nullptr, FALSE);
+    return 0;
+}
+
+// WM_MERGE_COMPLETE handler
+static LRESULT handle_wm_merge_complete(HWND hwnd, WPARAM wParam, LPARAM lParam) {
+    (void)wParam; (void)lParam;
+    KillTimer(hwnd, MERGE_PROGRESS_TIMER_ID);
+    const MergeResult* mr = worker_get_merge_result();
+    MergeResult result = mr ? *mr : MergeResult{};
+    worker_ack_complete();
+
+    if (result.outcome == MergeOutcome::Conflicts) {
+        sidebar_load_status();
+        status_bar_refresh_merge_state();
+        // No success toast — sticky status bar shows "Merging · N conflicts"
+        wchar_t msg[256];
+        swprintf_s(msg, L"Merge stopped with %zu conflict(s).\n\n"
+                        L"Files marked U are pinned at the top of Changes.\n"
+                        L"Right-click: Use Ours / Use Theirs / Mark Resolved, then Continue Merge.",
+                   result.conflict_count);
+        MessageBoxW(hwnd, msg, L"Merge Conflicts", MB_OK | MB_ICONWARNING);
+    } else if (result.outcome == MergeOutcome::CleanMerge ||
+               result.outcome == MergeOutcome::FastForward ||
+               result.outcome == MergeOutcome::UpToDate) {
+        sidebar_load_status();
+        status_bar_refresh_merge_state();
+        git_read_head(&g_repo);
+        // Quiet success (fetch-style)
+    } else if (result.outcome == MergeOutcome::MultipleBasesUnsupported) {
+        status_bar_refresh_merge_state();
+        MessageBoxW(hwnd,
+            L"Multiple merge bases detected, but recursive merge could not be completed.\n\n"
+            L"No merge was started.",
+            L"Merge", MB_OK | MB_ICONWARNING);
+    } else {
+        sidebar_load_status();
+        status_bar_refresh_merge_state();
+        wchar_t err[512];
+        MultiByteToWideChar(CP_UTF8, 0, result.error_message, -1, err, 512);
+        MessageBoxW(hwnd, err[0] ? err : L"Merge failed", L"Merge Error", MB_OK | MB_ICONERROR);
+    }
     InvalidateRect(hwnd, nullptr, FALSE);
     return 0;
 }
@@ -9003,6 +9358,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     case WM_CLONE_COMPLETE:
         return handle_wm_clone_complete(hwnd, wParam, lParam);
+    case WM_MERGE_COMPLETE:
+        return handle_wm_merge_complete(hwnd, wParam, lParam);
 
     case WM_FILE_CHANGED:
         return handle_wm_file_changed(hwnd, wParam, lParam);
@@ -9291,10 +9648,130 @@ void cmd_push() {
 
 void cmd_pull() {
     if (worker_is_busy()) return;
+    if (git_merge_in_progress(&g_repo)) {
+        MessageBoxW(g_main_window,
+            L"Cannot pull while a merge is in progress.\n\n"
+            L"Continue or Abort the merge first.",
+            L"Merge in Progress", MB_OK | MB_ICONWARNING);
+        return;
+    }
     worker_start_async_pull("origin");
 }
 
+// Merge a branch by name (palette git.merge / branch picker)
+void cmd_merge_branch_by_name(const char* branch_name) {
+    if (!branch_name || !branch_name[0]) return;
+    if (worker_is_busy()) {
+        MessageBoxW(g_main_window, L"Another operation is in progress.", L"Merge",
+                    MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (git_merge_in_progress(&g_repo)) {
+        MessageBoxW(g_main_window,
+            L"A merge is already in progress.\n\nContinue or Abort first.",
+            L"Merge", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    // Find branch (local name or remote "origin/foo")
+    const GitRef* found = nullptr;
+    for (size_t i = 0; i < g_sidebar.branch_count; i++) {
+        if (strcmp(g_sidebar.branches[i].name, branch_name) == 0) {
+            found = &g_sidebar.branches[i];
+            break;
+        }
+    }
+    if (!found) {
+        MessageBoxW(g_main_window, L"Branch not found.", L"Merge", MB_OK | MB_ICONERROR);
+        return;
+    }
+
+    // Confirm with short SHA
+    wchar_t name_w[128], sha_w[16];
+    MultiByteToWideChar(CP_UTF8, 0, branch_name, -1, name_w, 128);
+    MultiByteToWideChar(CP_UTF8, 0, found->sha, 7, sha_w, 16);
+    sha_w[7] = L'\0';
+    wchar_t msg[320];
+    swprintf_s(msg, L"Merge branch '%s' (%s) into the current branch?", name_w, sha_w);
+    if (MessageBoxW(g_main_window, msg, L"Merge",
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+
+    if (!worker_start_async_merge(found->sha, branch_name, false)) {
+        MessageBoxW(g_main_window, L"Failed to start merge.", L"Merge Error",
+                    MB_OK | MB_ICONERROR);
+    }
+}
+
+void cmd_merge() {
+    // Opens palette input mode via requires_input; execute path for completeness
+    LOG("cmd_merge — use palette input to pick a branch");
+}
+
+void cmd_merge_continue() {
+    if (worker_is_busy()) return;
+    if (!git_merge_in_progress(&g_repo)) return;
+    if (!git_merge_apply_complete(&g_repo)) {
+        MessageBoxW(g_main_window,
+            L"Merge apply is incomplete.\n\nUse Abort Merge to recover, then try again.",
+            L"Merge", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    if (git_merge_conflict_count(&g_repo) > 0) {
+        wchar_t msg[256];
+        swprintf_s(msg, L"%zu file(s) still unmerged.\n\nResolve conflicts and stage them, then continue.",
+                   git_merge_conflict_count(&g_repo));
+        MessageBoxW(g_main_window, msg, L"Merge", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    char msg_buf[4096] = {};
+    git_merge_read_msg(&g_repo, msg_buf, sizeof(msg_buf));
+    MergeResult mr = {};
+    RepoLockGuard lock;
+    if (git_merge_continue(&g_repo, msg_buf[0] ? msg_buf : "Merge\n", &mr)) {
+        sidebar_load_status();
+        status_bar_refresh_merge_state();
+        git_read_head(&g_repo);
+        InvalidateRect(g_main_window, nullptr, FALSE);
+    } else {
+        wchar_t err[512];
+        MultiByteToWideChar(CP_UTF8, 0, mr.error_message, -1, err, 512);
+        MessageBoxW(g_main_window, err, L"Continue Merge Failed", MB_OK | MB_ICONERROR);
+    }
+}
+
+void cmd_merge_abort() {
+    if (worker_is_busy()) return;
+    if (!git_merge_in_progress(&g_repo)) return;
+    int r = MessageBoxW(g_main_window,
+        L"Abort the merge and restore the repository to its pre-merge state?\n\n"
+        L"Conflict markers and merge changes will be discarded.",
+        L"Abort Merge", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+    if (r != IDYES) return;
+    char err[256] = {};
+    file_watcher_suppress();
+    {
+        RepoLockGuard lock;
+        if (git_merge_abort(&g_repo, err, sizeof(err))) {
+            sidebar_load_status();
+            status_bar_refresh_merge_state();
+            InvalidateRect(g_main_window, nullptr, FALSE);
+        } else {
+            wchar_t werr[512];
+            MultiByteToWideChar(CP_UTF8, 0, err, -1, werr, 512);
+            MessageBoxW(g_main_window, werr, L"Abort Merge Failed", MB_OK | MB_ICONERROR);
+        }
+    }
+    file_watcher_resume();
+}
+
 void cmd_commit() {
+    // Merge-aware: if merge ready, conclude via commit path
+    if (git_merge_in_progress(&g_repo)) {
+        cmd_merge_continue();
+        return;
+    }
     // Focus the commit box and let user enter message
     g_sidebar.commit_box_focused = true;
     InvalidateRect(g_main_window, nullptr, FALSE);
@@ -9339,6 +9816,14 @@ void cmd_create_branch_with_name(const char* branch_name) {
 
 void cmd_switch_branch_by_name(const char* branch_name) {
     if (!branch_name || branch_name[0] == '\0') return;
+
+    if (git_merge_in_progress(&g_repo)) {
+        MessageBoxW(g_main_window,
+            L"Cannot switch branches while a merge is in progress.\n\n"
+            L"Continue or Abort the merge first.",
+            L"Merge in Progress", MB_OK | MB_ICONWARNING);
+        return;
+    }
 
     // Find branch matching name
     for (size_t i = 0; i < g_sidebar.branch_count; i++) {
@@ -9456,6 +9941,13 @@ void cmd_palette_fetch_remote(const char* remote_name) {
 }
 
 void cmd_discard_all() {
+    if (git_merge_in_progress(&g_repo)) {
+        MessageBoxW(g_main_window,
+            L"Cannot discard all changes while a merge is in progress.\n\n"
+            L"Resolve conflicts or Abort Merge instead.",
+            L"Merge in Progress", MB_OK | MB_ICONWARNING);
+        return;
+    }
     // Confirm before discarding
     int result = MessageBoxW(g_main_window,
         L"Are you sure you want to discard all changes? This cannot be undone.",
@@ -9466,6 +9958,7 @@ void cmd_discard_all() {
         RepoLockGuard lock;
         // Discard each unstaged file
         for (size_t i = 0; i < g_sidebar.changed_count; i++) {
+            if (g_sidebar.changed_files[i].status == FileStatus::Unmerged) continue;
             char path[Git::MAX_PATH_LEN];
             WideCharToMultiByte(CP_UTF8, 0, g_sidebar.changed_files[i].full_path, -1,
                                 path, sizeof(path), nullptr, nullptr);

@@ -832,6 +832,8 @@ void checkout_branch_by_ref_index(HWND hwnd, int git_ref_index);
 void update_branch_hover_tooltip(int node_index);
 
 // Git commit (full data - used for details view)
+// Note: only the first two parents are stored here for display/compat.
+// Graph walks that need every parent must use GitCommitWalkInfo.
 struct GitCommit {
     char sha[Git::SHA1_HEX_SIZE + 1];
     char tree_sha[Git::SHA1_HEX_SIZE + 1];
@@ -844,6 +846,75 @@ struct GitCommit {
     char committer_email[128];
     int64_t committer_time;
     char message[Git::MAX_COMMIT_MSG];
+};
+
+// Lightweight commit info for ancestry walks (merge-base, etc.).
+// Holds EVERY parent line (dynamically allocated) and committer time.
+// Caller must call git_commit_walk_info_free() when done.
+struct GitCommitWalkInfo {
+    char sha[Git::SHA1_HEX_SIZE + 1];
+    char tree_sha[Git::SHA1_HEX_SIZE + 1];
+    int64_t committer_time = 0;
+    char (*parents)[Git::SHA1_HEX_SIZE + 1] = nullptr;  // heap array of hex SHAs
+    size_t parent_count = 0;
+};
+
+// Best common ancestors of two commits (may be empty, one, or many).
+// Caller must call git_merge_base_set_free() when done.
+struct MergeBaseSet {
+    char (*shas)[Git::SHA1_HEX_SIZE + 1] = nullptr;  // heap array of hex SHAs
+    size_t count = 0;
+};
+
+// ---------------------------------------------------------------------------
+// Merge operation types
+// ---------------------------------------------------------------------------
+
+enum class GitRepoState {
+    Normal = 0,
+    Merging
+};
+
+enum class MergeOutcome {
+    UpToDate = 0,
+    FastForward,
+    CleanMerge,
+    Conflicts,
+    MultipleBasesUnsupported,
+    Failed
+};
+
+enum class MergePhase {
+    Idle = 0,
+    Preparing,
+    FindingBase,
+    MergingTrees,
+    WritingIndex,
+    WritingWorktree,
+    CreatingCommit,
+    Complete
+};
+
+struct MergeProgress {
+    std::atomic<MergePhase> phase{MergePhase::Idle};
+    std::atomic<size_t> files_done{0};
+    std::atomic<size_t> files_total{0};
+    std::atomic<uint64_t> generation{0};
+};
+
+struct MergeOptions {
+    bool no_ff = false;
+    char theirs_label[128] = {};  // branch name for markers + MERGE_MSG
+    void (*progress_callback)(const MergeProgress* progress, void* user_data) = nullptr;
+    void* progress_user_data = nullptr;
+};
+
+struct MergeResult {
+    MergeOutcome outcome = MergeOutcome::Failed;
+    char merge_commit_sha[Git::SHA1_HEX_SIZE + 1] = {};
+    size_t conflict_count = 0;
+    size_t files_changed = 0;
+    char error_message[512] = {};
 };
 
 // CommitMeta flags
@@ -1072,7 +1143,8 @@ enum class GitFileStatus {
     Added,
     Deleted,
     Renamed,
-    Untracked
+    Untracked,
+    Unmerged   // conflicted path (index stages 1/2/3)
 };
 
 // Git status entry
@@ -1344,6 +1416,79 @@ bool git_read_head(GitRepository* repo);
 size_t git_list_refs(GitRepository* repo, GitRef* refs, size_t max_refs);
 bool git_read_commit(GitRepository* repo, const char* sha, GitCommit* commit);
 
+// Read commit for graph walks: all parent SHAs + committer timestamp.
+// Does not silently truncate parents (fails if parent count is pathological).
+// On success, caller must git_commit_walk_info_free(out).
+bool git_commit_walk_info(GitRepository* repo, const char* sha, GitCommitWalkInfo* out);
+void git_commit_walk_info_free(GitCommitWalkInfo* info);
+
+// Merge-base: paint-down-to-common over all parents.
+// Returns the set of best common ancestors (0, 1, or many for criss-cross).
+// On success, caller must git_merge_base_set_free(out).
+bool git_merge_bases(GitRepository* repo,
+                     const char* commit_a, const char* commit_b,
+                     MergeBaseSet* out);
+void git_merge_base_set_free(MergeBaseSet* set);
+
+// Convenience: succeeds only when exactly one best base exists.
+// Fails (false) if zero or multiple bases (no silent pick).
+bool git_merge_base_single(GitRepository* repo,
+                           const char* commit_a, const char* commit_b,
+                           char* out_base_sha, size_t out_size);
+
+// Merge ours (HEAD) with theirs_commit_sha. Requires clean worktree/index (v1).
+// Rejects detached HEAD and multiple merge bases (until recursive ships).
+bool git_merge(GitRepository* repo, const char* theirs_commit_sha,
+               const MergeOptions* options, MergeResult* result);
+
+// Conclude merge when apply is complete and no unmerged paths remain.
+bool git_merge_continue(GitRepository* repo, const char* message, MergeResult* result);
+
+// Abort merge: force-restore ORIG_HEAD tree/index/worktree and clear state.
+bool git_merge_abort(GitRepository* repo, char* error_out, size_t error_size);
+
+GitRepoState git_repo_state(GitRepository* repo);
+bool git_merge_in_progress(GitRepository* repo);
+bool git_merge_apply_complete(GitRepository* repo);  // false if interrupted mid-apply
+size_t git_merge_conflict_count(GitRepository* repo);
+bool git_merge_read_msg(GitRepository* repo, char* out_msg, size_t out_size);
+
+// Conflict resolution helpers (index must be open/locked by caller as needed)
+bool git_index_resolve_stage(GitRepository* repo, GitIndexFull* index,
+                             const char* path, uint8_t stage /*1..3*/);
+bool git_index_resolve_content(GitRepository* repo, GitIndexFull* index,
+                               const char* path, uint32_t mode);
+bool git_index_resolve_delete(GitRepository* repo, GitIndexFull* index,
+                              const char* path);
+
+// High-level resolve (lock + open + write + unlock). stage 2=ours, 3=theirs.
+bool git_merge_resolve_stage(GitRepository* repo, const char* path, uint8_t stage);
+bool git_merge_resolve_mark(GitRepository* repo, const char* path);  // worktree content
+bool git_merge_resolve_delete(GitRepository* repo, const char* path);
+
+// Test-only fault injection for merge apply durability.
+// 0=off; 1=after ORIG_HEAD; 2=after incomplete journal; 3=after MERGE_HEAD;
+// 4=after index write; 5=mid-worktree (first path); 6=after journal complete (before commit);
+// 7=after commit object, before ref CAS.
+void git_merge_test_set_crash_point(int point);
+int git_merge_test_get_crash_point();
+
+// Multi-parent commit creation (merge commits, stash, etc.). parent_count max 8.
+bool git_commit_create_multi(GitRepository* repo, const char* tree_sha,
+                             const char** parent_shas, size_t parent_count,
+                             const char* author_name, const char* author_email,
+                             const char* committer_name, const char* committer_email,
+                             const char* message, char* out_commit_sha,
+                             int64_t author_time = -1);
+
+// Compare-and-swap ref update: only writes if current value matches expected_old_sha
+// (or ref is missing when expected_old_sha is all zeros / empty).
+bool git_ref_update_cas(GitRepository* repo, const char* ref_name,
+                        const char* expected_old_sha, const char* new_sha);
+
+// Durable atomic write (FlushFileBuffers + ReplaceFile where possible)
+bool write_file_atomic_durable(const wchar_t* path, const void* data, size_t size);
+
 // Repository initialization (for clone)
 bool git_repo_init(const wchar_t* path);
 bool git_remote_add(GitRepository* repo, const char* name, const char* url);
@@ -1489,6 +1634,10 @@ bool ensure_directory(const wchar_t* path);
 
 // Tree building (for commits)
 bool git_write_tree_from_index(GitRepository* repo, char* out_tree_sha);
+// Build a tree from an in-memory flat entry list (stage-0 only; sorted by path).
+// Used by recursive merge virtual-base construction (ODB only, no index write).
+bool git_write_tree_from_entries(GitRepository* repo, GitIndexEntryFull* entries,
+                                 size_t entry_count, char* out_tree_sha);
 
 // Git config loading
 bool git_config_load(GitRepository* repo, GitConfig* config);
@@ -1711,7 +1860,7 @@ void platform_cleanup();
 // ============================================================================
 
 // Worker thread job types (must match WorkerThreadState::JobType in platform_worker.cpp)
-enum class WorkerJobType { None, Fetch, Push, Pull, Checkout, Clone };
+enum class WorkerJobType { None, Fetch, Push, Pull, Checkout, Clone, Merge };
 
 // Start async fetch operation
 bool worker_start_async_fetch(const char* remote_name, bool silent = false);
@@ -1727,6 +1876,9 @@ bool worker_start_async_checkout(const GitRef* ref, bool create_tracking, const 
 
 // Start async clone operation
 bool worker_start_async_clone(const char* url, const wchar_t* destination);
+
+// Start async merge (theirs = commit SHA; label for markers/MERGE_MSG)
+bool worker_start_async_merge(const char* theirs_sha, const char* theirs_label, bool no_ff);
 
 // Check if worker is currently busy (running or awaiting UI completion ack)
 bool worker_is_busy();
@@ -1744,6 +1896,7 @@ const PushProgress* worker_get_push_progress();
 const PullProgress* worker_get_pull_progress();
 const CheckoutProgress* worker_get_checkout_progress();
 const CloneProgress* worker_get_clone_progress();
+const MergeProgress* worker_get_merge_progress();
 
 // Request cancellation of current operation
 void worker_request_clone_cancel();
@@ -1752,6 +1905,7 @@ void worker_request_clone_cancel();
 const FetchResult* worker_get_fetch_result();
 const PushResult* worker_get_push_result();
 const PullResult* worker_get_pull_result();
+const MergeResult* worker_get_merge_result();
 const CheckoutResult* worker_get_checkout_result();
 const CloneResult* worker_get_clone_result();
 const wchar_t* worker_get_clone_destination();
@@ -1779,6 +1933,13 @@ void file_watcher_stop();
 
 // Check if file watcher is currently running
 bool file_watcher_is_running();
+
+// Suppress status refresh from watcher notifications (merge apply, bulk ops).
+// Nested: each suppress() must pair with resume(). While suppressed, change
+// events are coalesced into a single refresh on final resume.
+void file_watcher_suppress();
+void file_watcher_resume();
+bool file_watcher_is_suppressed();
 
 // ============================================================================
 // Dialog Widgets API (modal dialogs: branch, auth, OAuth, stash)
@@ -1849,6 +2010,7 @@ void dialog_widgets_tick(float dt);
 //  11  - (unused)                   Was: Animation tick timer (now self-driving)
 //  12  - OAUTH_COUNTDOWN_TIMER_ID   OAuth dialog countdown
 //  13  - EDITOR_COALESCE_TIMER_ID   Code editor undo coalescing
+//  14  - MERGE_PROGRESS_TIMER_ID    Merge operation progress
 //
 // ============================================================================
 
@@ -1873,6 +2035,7 @@ constexpr UINT_PTR PUSH_PROGRESS_TIMER_ID = 6;
 constexpr UINT_PTR PULL_PROGRESS_TIMER_ID = 7;
 constexpr UINT_PTR CHECKOUT_PROGRESS_TIMER_ID = 8;
 constexpr UINT_PTR CLONE_PROGRESS_TIMER_ID = 10;
+constexpr UINT_PTR MERGE_PROGRESS_TIMER_ID = 14;
 
 // Background sync timer
 constexpr UINT_PTR BACKGROUND_SYNC_TIMER_ID = 5;

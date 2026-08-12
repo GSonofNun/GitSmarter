@@ -8,6 +8,7 @@
 |Checkout:{git_checkout.cpp:working tree,file checkout}
 |Push:{git_push.cpp:pack generation}
 |History:{git_history.cpp:commit graph,traversal}
+|Merge:{git_merge.cpp:merge-base,git_merge_ops.cpp:three-way apply/abort/continue}
 |Syntax:{git_syntax.cpp:syntax highlighting}
 
 Low-level git implementation without libgit2 or CLI. Direct parsing of git internals.
@@ -51,6 +52,8 @@ git_index_read(&index, repo->git_dir);
 | git_checkout.cpp | Working tree updates, file checkout |
 | git_push.cpp | Pack generation for push operations |
 | git_history.cpp | Commit graph traversal, history walking |
+| git_merge.cpp | Merge-base (paint-down-to-common) |
+| git_merge_ops.cpp | Three-way merge plan/apply, MERGE_HEAD state, continue/abort |
 | git_syntax.cpp | Syntax highlighting for diff viewer |
 | git_test.cpp | Git-related test utilities |
 
