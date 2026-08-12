@@ -100,17 +100,29 @@ struct TsfTextStore : public ITextStoreACP, public ITfContextOwnerCompositionSin
     }
 
     ~TsfTextStore() {
+        // Clear TSF focus before uninitializing this document. Safe to call
+        // even if this store was not the active one. Guards against g_tsf
+        // having been cleaned up already (defense in depth for shutdown order).
+        if (g_tsf.thread_mgr && document_mgr_) {
+            g_tsf.thread_mgr->SetFocus(nullptr);
+        }
+
         if (context_) {
             if (document_mgr_) {
+                // Use TF_POPF_ALL for final uninit of this document manager.
+                // Ignore HRESULT; during shutdown the provider may be detaching.
                 document_mgr_->Pop(TF_POPF_ALL);
             }
             context_->Release();
+            context_ = nullptr;
         }
         if (document_mgr_) {
             document_mgr_->Release();
+            document_mgr_ = nullptr;
         }
         if (sink_) {
             sink_->Release();
+            sink_ = nullptr;
         }
     }
 

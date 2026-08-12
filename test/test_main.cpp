@@ -42,6 +42,8 @@
 #include "../src/git/git_repo.cpp"
 #include "../src/git/git_test.cpp"
 #include "../src/git/git_checkout.cpp"
+#include "../src/git/git_merge.cpp"
+#include "../src/git/git_merge_ops.cpp"
 #include "../src/git/git_clone.cpp"
 #include "../src/network.cpp"
 
@@ -184,6 +186,12 @@ extern "C" bool test_concurrent_pack_access(const wchar_t* pack_path, int num_th
 
 // Tier 13: Cherry-pick and Revert tests
 #include "test_cherry_pick.cpp"
+
+// Tier 13b: Merge-base tests (PR-1)
+#include "test_merge_base.cpp"
+
+// Tier 13c: Merge apply / abort / continue
+#include "test_merge.cpp"
 
 // Tier 14: UI Widget System tests
 // Stub for g_animation_scheduler (defined in platform.cpp which tests don't include)

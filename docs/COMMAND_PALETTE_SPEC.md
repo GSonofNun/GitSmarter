@@ -647,12 +647,15 @@ struct PaletteCommand {
 | ID | Name | Visible When | Category |
 |----|------|--------------|----------|
 | `git.createBranchFromHead` | Create Branch from HEAD | Detached HEAD | Git |
+| `git.merge` | Merge Branch into Current... | Repo open, not merging, not detached | Git |
+| `git.mergeContinue` | Continue Merge | Merge in progress (apply complete) | Git |
+| `git.mergeAbort` | Abort Merge | Merge in progress | Git |
 
-**Planned Git State Commands (not implemented)** — these require merge/rebase/cherry-pick/bisect support (see Section 5.2) and do not exist in the registry yet:
+**Aliases:** `merge` / `m` → `git.merge`; `continue` → `git.mergeContinue`; `abort` → `git.mergeAbort`.
+
+**Planned Git State Commands (not implemented)** — rebase/cherry-pick/bisect:
 | ID | Name | Visible When | Category |
 |----|------|--------------|----------|
-| `git.mergeContinue` | Continue Merge | Merge in progress | Git |
-| `git.mergeAbort` | Abort Merge | Merge in progress | Git |
 | `git.rebaseContinue` | Continue Rebase | Rebase in progress | Git |
 | `git.rebaseAbort` | Abort Rebase | Rebase in progress | Git |
 | `git.rebaseSkip` | Skip Commit | Rebase in progress | Git |

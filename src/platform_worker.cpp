@@ -18,7 +18,7 @@ struct WorkerThreadState {
     HANDLE shutdown_event = nullptr;  // Signaled to shutdown thread
 
     // Current job
-    enum class JobType { None, Fetch, Push, Pull, Checkout, Clone } job_type = JobType::None;
+    enum class JobType { None, Fetch, Push, Pull, Checkout, Clone, Merge } job_type = JobType::None;
     // Job finished on worker thread but UI has not yet handled the completion message.
     // Keeps worker "busy" so a new job cannot overwrite results / kill progress timers
     // before the matching WM_*_COMPLETE handler runs.
@@ -54,6 +54,13 @@ struct WorkerThreadState {
     wchar_t clone_destination[Git::MAX_PATH_LEN] = {0};
     CloneProgress clone_progress;
     CloneResult clone_result;
+
+    // Merge-specific fields
+    char merge_theirs_sha[Git::SHA1_HEX_SIZE + 1] = {0};
+    char merge_theirs_label[128] = {0};
+    bool merge_no_ff = false;
+    MergeProgress merge_progress;
+    MergeResult merge_result;
 
     // Speed calculation
     uint64_t speed_samples[10] = {0};  // Rolling window of bytes/sec
@@ -269,6 +276,44 @@ static DWORD WINAPI worker_thread_proc(LPVOID param) {
                 constexpr UINT WM_CHECKOUT_COMPLETE = WM_USER + 104;
                 worker_signal_complete(WorkerThreadState::JobType::Checkout, WM_CHECKOUT_COMPLETE, success);
             }
+            else if (job == WorkerThreadState::JobType::Merge) {
+                g_worker.merge_progress.phase.store(MergePhase::Preparing);
+                g_worker.merge_progress.files_done.store(0);
+                g_worker.merge_progress.files_total.store(0);
+                g_worker.merge_progress.generation.fetch_add(1);
+
+                char theirs_sha[Git::SHA1_HEX_SIZE + 1];
+                char theirs_label[128];
+                bool no_ff;
+                EnterCriticalSection(&g_worker_lock);
+                strcpy_s(theirs_sha, g_worker.merge_theirs_sha);
+                strcpy_s(theirs_label, g_worker.merge_theirs_label);
+                no_ff = g_worker.merge_no_ff;
+                LeaveCriticalSection(&g_worker_lock);
+
+                MergeOptions options = {};
+                options.no_ff = no_ff;
+                strcpy_s(options.theirs_label, theirs_label);
+                options.progress_callback = [](const MergeProgress* progress, void*) {
+                    g_worker.merge_progress.phase.store(progress->phase.load());
+                    g_worker.merge_progress.files_done.store(progress->files_done.load());
+                    g_worker.merge_progress.files_total.store(progress->files_total.load());
+                    g_worker.merge_progress.generation.fetch_add(1);
+                };
+
+                bool success;
+                {
+                    // Suppress watcher so half-written index/worktree does not trigger status
+                    file_watcher_suppress();
+                    RepoLockGuard lock;
+                    success = git_merge(&g_repo, theirs_sha, &options, &g_worker.merge_result);
+                    // Keep suppress until after unlock; resume releases coalesced refresh
+                }
+                file_watcher_resume();
+
+                constexpr UINT WM_MERGE_COMPLETE = WM_USER + 107;
+                worker_signal_complete(WorkerThreadState::JobType::Merge, WM_MERGE_COMPLETE, success);
+            }
             else if (job == WorkerThreadState::JobType::Clone) {
                 // Reset clone progress
                 g_worker.clone_progress.phase.store(ClonePhase::Initializing);
@@ -473,6 +518,32 @@ bool worker_start_async_clone(const char* url, const wchar_t* destination) {
     return true;
 }
 
+// Start async merge operation
+bool worker_start_async_merge(const char* theirs_sha, const char* theirs_label, bool no_ff) {
+    if (!theirs_sha || !theirs_sha[0]) return false;
+
+    EnterCriticalSection(&g_worker_lock);
+    if (worker_is_occupied_unlocked()) {
+        LeaveCriticalSection(&g_worker_lock);
+        return false;
+    }
+
+    strncpy_s(g_worker.merge_theirs_sha, theirs_sha, sizeof(g_worker.merge_theirs_sha) - 1);
+    if (theirs_label && theirs_label[0]) {
+        strncpy_s(g_worker.merge_theirs_label, theirs_label, sizeof(g_worker.merge_theirs_label) - 1);
+    } else {
+        g_worker.merge_theirs_label[0] = '\0';
+    }
+    g_worker.merge_no_ff = no_ff;
+    g_worker.merge_result = {};
+    g_worker.job_type = WorkerThreadState::JobType::Merge;
+    LeaveCriticalSection(&g_worker_lock);
+
+    SetTimer(g_main_window, MERGE_PROGRESS_TIMER_ID, FETCH_PROGRESS_INTERVAL_MS, nullptr);
+    SetEvent(g_worker.work_event);
+    return true;
+}
+
 // Check if worker is currently busy (running job or awaiting UI completion ack)
 bool worker_is_busy() {
     EnterCriticalSection(&g_worker_lock);
@@ -522,6 +593,14 @@ const CheckoutProgress* worker_get_checkout_progress() {
 // Get clone progress (for UI rendering)
 const CloneProgress* worker_get_clone_progress() {
     return &g_worker.clone_progress;
+}
+
+const MergeProgress* worker_get_merge_progress() {
+    return &g_worker.merge_progress;
+}
+
+const MergeResult* worker_get_merge_result() {
+    return &g_worker.merge_result;
 }
 
 // Request cancellation of clone operation

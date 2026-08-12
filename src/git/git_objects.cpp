@@ -578,12 +578,19 @@ bool git_read_commit(GitRepository* repo, const char* sha, GitCommit* commit) {
         return false;
     }
 
-    // Parse parent(s) - there may be 0, 1, or 2 parents
-    if (strncmp(ptr, "parent ", 7) == 0) {
-        ptr = parse_commit_line(ptr, "parent ", commit->parent_sha, sizeof(commit->parent_sha));
-        if (ptr && strncmp(ptr, "parent ", 7) == 0) {
-            ptr = parse_commit_line(ptr, "parent ", commit->parent2_sha, sizeof(commit->parent2_sha));
+    // Parse parent(s). GitCommit only stores the first two for display/compat,
+    // but we must skip ALL parent lines so author/committer still parse on octopus
+    // commits (3+ parents). Use git_commit_walk_info() when all parents are needed.
+    while (ptr && strncmp(ptr, "parent ", 7) == 0) {
+        char parent_buf[Git::SHA1_HEX_SIZE + 1] = {};
+        const char* next = parse_commit_line(ptr, "parent ", parent_buf, sizeof(parent_buf));
+        if (!next) break;
+        if (commit->parent_sha[0] == '\0') {
+            strcpy_s(commit->parent_sha, parent_buf);
+        } else if (commit->parent2_sha[0] == '\0') {
+            strcpy_s(commit->parent2_sha, parent_buf);
         }
+        ptr = next;
     }
 
     // Parse author
@@ -625,6 +632,111 @@ bool git_read_commit(GitRepository* repo, const char* sha, GitCommit* commit) {
 
     delete[] data;
     return true;
+}
+
+// Hard cap to refuse pathological parent lists (not a silent truncate).
+static constexpr size_t kMaxCommitParentsWalk = 65536;
+
+// Read commit for graph walks: every parent SHA + committer timestamp.
+// Caller must git_commit_walk_info_free() on success.
+bool git_commit_walk_info(GitRepository* repo, const char* sha, GitCommitWalkInfo* out) {
+    if (!repo || !repo->is_valid || !sha || !out) return false;
+
+    memset(out, 0, sizeof(GitCommitWalkInfo));
+    strncpy_s(out->sha, sha, Git::SHA1_HEX_SIZE);
+    out->sha[Git::SHA1_HEX_SIZE] = '\0';
+
+    char* data = nullptr;
+    GitObjectType type;
+    size_t size = read_loose_object(repo, sha, &data, &type);
+
+    if (size == 0 || !data) {
+        int pack_type;
+        data = read_pack_object_by_sha(repo, sha, &pack_type, &size);
+        if (!data || size == 0) {
+            return false;
+        }
+        type = static_cast<GitObjectType>(pack_type);
+    }
+
+    if (type != GitObjectType::Commit) {
+        delete[] data;
+        return false;
+    }
+
+    const char* ptr = data;
+    char line_buf[1024];
+
+    ptr = parse_commit_line(ptr, "tree ", out->tree_sha, sizeof(out->tree_sha));
+    if (!ptr) {
+        delete[] data;
+        return false;
+    }
+
+    size_t parent_cap = 0;
+    while (ptr && strncmp(ptr, "parent ", 7) == 0) {
+        if (out->parent_count >= kMaxCommitParentsWalk) {
+            LOG_WARN("git_commit_walk_info: parent count exceeds %zu for %.7s",
+                     kMaxCommitParentsWalk, sha);
+            delete[] out->parents;
+            out->parents = nullptr;
+            out->parent_count = 0;
+            delete[] data;
+            return false;
+        }
+
+        if (out->parent_count >= parent_cap) {
+            size_t new_cap = parent_cap == 0 ? 4 : parent_cap * 2;
+            if (new_cap > kMaxCommitParentsWalk) new_cap = kMaxCommitParentsWalk;
+            char (*grown)[Git::SHA1_HEX_SIZE + 1] =
+                new (std::nothrow) char[new_cap][Git::SHA1_HEX_SIZE + 1];
+            if (!grown) {
+                delete[] out->parents;
+                out->parents = nullptr;
+                out->parent_count = 0;
+                delete[] data;
+                return false;
+            }
+            if (out->parents) {
+                memcpy(grown, out->parents, out->parent_count * sizeof(grown[0]));
+                delete[] out->parents;
+            }
+            out->parents = grown;
+            parent_cap = new_cap;
+        }
+
+        char parent_buf[Git::SHA1_HEX_SIZE + 1] = {};
+        const char* next = parse_commit_line(ptr, "parent ", parent_buf, sizeof(parent_buf));
+        if (!next) break;
+        strcpy_s(out->parents[out->parent_count], parent_buf);
+        out->parent_count++;
+        ptr = next;
+    }
+
+    // Skip author line (walk only needs committer time for ordering)
+    if (ptr && strncmp(ptr, "author ", 7) == 0) {
+        ptr = parse_commit_line(ptr, "author ", line_buf, sizeof(line_buf));
+        (void)line_buf;
+    }
+
+    if (ptr && strncmp(ptr, "committer ", 10) == 0) {
+        ptr = parse_commit_line(ptr, "committer ", line_buf, sizeof(line_buf));
+        if (ptr) {
+            char name[128], email[128];
+            parse_signature(line_buf, name, sizeof(name), email, sizeof(email),
+                            &out->committer_time);
+        }
+    }
+
+    delete[] data;
+    return true;
+}
+
+void git_commit_walk_info_free(GitCommitWalkInfo* info) {
+    if (!info) return;
+    delete[] info->parents;
+    info->parents = nullptr;
+    info->parent_count = 0;
 }
 
 // ============================================================================
@@ -1091,6 +1203,65 @@ bool write_file_atomic(const wchar_t* path, const void* data, size_t size) {
     }
 
     return true;
+}
+
+// Durable atomic write for merge state / index / refs.
+// Flushes temp file data before rename; prefers ReplaceFileW when dest exists.
+bool write_file_atomic_durable(const wchar_t* path, const void* data, size_t size) {
+    if (!path || (!data && size > 0)) return false;
+
+    wchar_t temp_path[Git::MAX_PATH_LEN];
+    swprintf_s(temp_path, L"%s.%lu.tmp", path, GetCurrentThreadId());
+
+    HANDLE file = CreateFileW(temp_path, GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+
+    const uint8_t* write_ptr = static_cast<const uint8_t*>(data);
+    size_t remaining = size;
+    bool write_ok = true;
+    while (remaining > 0) {
+        DWORD chunk = (remaining > 0x7FFFFFFF) ? 0x7FFFFFFF : static_cast<DWORD>(remaining);
+        DWORD written = 0;
+        if (!WriteFile(file, write_ptr, chunk, &written, nullptr) || written != chunk) {
+            write_ok = false;
+            break;
+        }
+        write_ptr += chunk;
+        remaining -= chunk;
+    }
+
+    if (write_ok) {
+        FlushFileBuffers(file);
+    }
+    CloseHandle(file);
+
+    if (!write_ok) {
+        DeleteFileW(temp_path);
+        return false;
+    }
+
+    // Prefer ReplaceFile when destination exists (no delete-before-move hole)
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (ReplaceFileW(path, temp_path, nullptr, REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr)) {
+            return true;
+        }
+        // Fall through to MoveFileEx
+    }
+
+    if (MoveFileExW(temp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return true;
+    }
+
+    // Last resort
+    DeleteFileW(path);
+    if (MoveFileW(temp_path, path)) {
+        return true;
+    }
+
+    DeleteFileW(temp_path);
+    return false;
 }
 
 // Write a loose git object to the repository

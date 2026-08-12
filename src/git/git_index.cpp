@@ -696,15 +696,25 @@ bool git_index_add_path(GitRepository* repo, GitIndexFull* index, const char* pa
     }
     new_entry.stage = 0;
 
-    // Preserve executable/symlink mode from existing stage-0 entry when present.
+    // Preserve executable/symlink mode from existing entries when present.
+    // Prefer stage 0; if resolving a conflict, fall back to stage 2 then 3.
     // On Windows the filesystem does not carry git's 100755 bit (core.filemode=false).
-    for (size_t i = 0; i < index->entry_count; i++) {
-        if (strcmp(index->entries[i].path, path) == 0 && index->entries[i].stage == 0) {
-            if (index->entries[i].mode != 0) {
-                new_entry.mode = index->entries[i].mode;
+    {
+        uint32_t preserved = 0;
+        for (size_t i = 0; i < index->entry_count; i++) {
+            if (strcmp(index->entries[i].path, path) != 0) continue;
+            if (index->entries[i].mode == 0) continue;
+            if (index->entries[i].stage == 0) {
+                preserved = index->entries[i].mode;
+                break;
             }
-            break;
+            if (index->entries[i].stage == 2 && preserved == 0) {
+                preserved = index->entries[i].mode;
+            } else if (index->entries[i].stage == 3 && preserved == 0) {
+                preserved = index->entries[i].mode;
+            }
         }
+        if (preserved != 0) new_entry.mode = preserved;
     }
 
     // Compute blob SHA
@@ -786,6 +796,120 @@ bool git_index_add_path(GitRepository* repo, GitIndexFull* index, const char* pa
 
     index->entries[index->entry_count++] = new_entry;
     return true;
+}
+
+// Resolve conflict by taking stage 1, 2, or 3 as the stage-0 result.
+bool git_index_resolve_stage(GitRepository* repo, GitIndexFull* index,
+                             const char* path, uint8_t stage) {
+    if (!repo || !index || !path || stage < 1 || stage > 3) return false;
+    if (!git_is_safe_relative_path(path)) return false;
+
+    const GitIndexEntryFull* src = nullptr;
+    for (size_t i = 0; i < index->entry_count; i++) {
+        if (strcmp(index->entries[i].path, path) == 0 && index->entries[i].stage == stage) {
+            src = &index->entries[i];
+            break;
+        }
+    }
+    if (!src) return false;
+
+    uint32_t mode = src->mode ? src->mode : Git::MODE_FILE;
+    char sha[Git::SHA1_HEX_SIZE + 1];
+    strcpy_s(sha, src->sha);
+
+    // Write blob content to worktree (except gitlink)
+    if (mode != Git::MODE_GITLINK) {
+        size_t size = 0;
+        char* data = git_read_blob(repo, sha, &size);
+        if (!data && size != 0) return false;
+        wchar_t wpath[Git::MAX_PATH_LEN];
+        if (!git_make_worktree_path(repo, path, wpath, Git::MAX_PATH_LEN)) {
+            delete[] data;
+            return false;
+        }
+        wchar_t root[Git::MAX_PATH_LEN];
+        utf8_to_wide_n(repo->path, root, Git::MAX_PATH_LEN);
+        if (!git_ensure_worktree_parent_dirs(wpath, root)) {
+            delete[] data;
+            return false;
+        }
+        bool ok = write_file_atomic(wpath, data ? data : "", size);
+        delete[] data;
+        if (!ok) return false;
+    }
+
+    git_index_remove_path(index, path);
+
+    if (index->entry_count >= index->capacity) {
+        size_t nc = index->capacity == 0 ? 16 : index->capacity * 2;
+        GitIndexEntryFull* n = new (std::nothrow) GitIndexEntryFull[nc];
+        if (!n) return false;
+        if (index->entries && index->entry_count) {
+            memcpy(n, index->entries, index->entry_count * sizeof(GitIndexEntryFull));
+        }
+        delete[] index->entries;
+        index->entries = n;
+        index->capacity = nc;
+    }
+    GitIndexEntryFull* e = &index->entries[index->entry_count++];
+    memset(e, 0, sizeof(*e));
+    strcpy_s(e->path, path);
+    strcpy_s(e->sha, sha);
+    e->mode = mode;
+    e->stage = 0;
+    stat_file_for_index(repo, path, e);
+    e->mode = mode;  // preserve git mode (executable) over FS default
+    e->stage = 0;
+    return true;
+}
+
+// Resolve conflict using current worktree content with explicit mode.
+bool git_index_resolve_content(GitRepository* repo, GitIndexFull* index,
+                               const char* path, uint32_t mode) {
+    if (!repo || !index || !path) return false;
+    if (!git_is_safe_relative_path(path)) return false;
+
+    // Prefer given mode; if 0, try stage 2 then 3 then default file
+    if (mode == 0) {
+        for (size_t i = 0; i < index->entry_count; i++) {
+            if (strcmp(index->entries[i].path, path) == 0 && index->entries[i].stage == 2) {
+                mode = index->entries[i].mode;
+                break;
+            }
+        }
+        if (mode == 0) {
+            for (size_t i = 0; i < index->entry_count; i++) {
+                if (strcmp(index->entries[i].path, path) == 0 && index->entries[i].stage == 3) {
+                    mode = index->entries[i].mode;
+                    break;
+                }
+            }
+        }
+        if (mode == 0) mode = Git::MODE_FILE;
+    }
+
+    if (!git_index_add_path(repo, index, path)) return false;
+
+    // Force mode after add_path (which may default to MODE_FILE)
+    for (size_t i = 0; i < index->entry_count; i++) {
+        if (strcmp(index->entries[i].path, path) == 0 && index->entries[i].stage == 0) {
+            index->entries[i].mode = mode;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Resolve conflict by accepting deletion.
+bool git_index_resolve_delete(GitRepository* repo, GitIndexFull* index, const char* path) {
+    if (!repo || !index || !path) return false;
+    if (!git_is_safe_relative_path(path)) return false;
+
+    wchar_t wpath[Git::MAX_PATH_LEN];
+    if (git_make_worktree_path(repo, path, wpath, Git::MAX_PATH_LEN)) {
+        DeleteFileW(wpath);
+    }
+    return git_index_remove_path(index, path);
 }
 
 // Remove all index entries matching path (handles multiple conflict stages)
@@ -2349,6 +2473,23 @@ bool git_status_compute(GitRepository* repo, GitStatus* status) {
 
         delete[] add_matched;
         delete[] del_matched;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 1b: Unmerged paths (index stages 1/2/3) — one row per path
+    // -------------------------------------------------------------------------
+    {
+        const char* last_path = nullptr;
+        for (size_t i = 0; i < index.entry_count; i++) {
+            if (index.entries[i].stage == 0) continue;
+            if (last_path && strcmp(last_path, index.entries[i].path) == 0) continue;
+            last_path = index.entries[i].path;
+            GitStatusEntry* se = git_status_append_unstaged(status);
+            if (!se) return fail_status();
+            strcpy_s(se->path, index.entries[i].path);
+            se->index_status = GitFileStatus::Unmerged;
+            se->worktree_status = GitFileStatus::Unmerged;
+        }
     }
 
     // -------------------------------------------------------------------------

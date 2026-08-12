@@ -1488,6 +1488,8 @@ bool git_pull(GitRepository* repo, const char* remote_name,
             LOG("git_pull: Restored auto-stash after fast-forward check failed");
         }
 
+        // Stash remote tip so UI can offer merge (new_sha = intended remote tip)
+        strcpy_s(result->new_sha, fetch_sha);
         strncpy_s(result->error_message, sizeof(result->error_message),
                   "Cannot fast-forward: local commits exist ahead of remote", _TRUNCATE);
         update_progress(PullPhase::NotFastForward);

@@ -56,6 +56,10 @@ void tsf_cleanup() {
     }
 
     if (g_tsf.thread_mgr) {
+        // Ensure no document has focus before deactivating. Outstanding
+        // document managers should have already been Popped by widget
+        // destruction (see g_widget_arena.destroy in platform_cleanup).
+        g_tsf.thread_mgr->SetFocus(nullptr);
         g_tsf.thread_mgr->Deactivate();
         g_tsf.thread_mgr->Release();
         g_tsf.thread_mgr = nullptr;

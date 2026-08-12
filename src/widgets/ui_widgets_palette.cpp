@@ -648,6 +648,7 @@ static void palette_exit_input_mode() {
 // Forward declarations for command execution with input (implemented in platform.cpp)
 extern void cmd_create_branch_with_name(const char* branch_name);
 extern void cmd_switch_branch_by_name(const char* branch_name);
+extern void cmd_merge_branch_by_name(const char* branch_name);
 extern void cmd_palette_stage_file(const char* path);
 extern void cmd_palette_unstage_file(const char* path);
 extern void cmd_palette_show_commit(size_t commit_index);
@@ -666,6 +667,8 @@ static void palette_execute_with_input(const PaletteCommand* cmd, const wchar_t*
         cmd_create_branch_with_name(input_utf8);
     } else if (strcmp(cmd->id, "git.switchBranch") == 0) {
         cmd_switch_branch_by_name(input_utf8);
+    } else if (strcmp(cmd->id, "git.merge") == 0) {
+        cmd_merge_branch_by_name(input_utf8);
     } else {
         // Fallback: just execute without input
         if (cmd->execute) {
@@ -696,6 +699,13 @@ static void palette_execute_result(const PaletteResult& result) {
         case PaletteResultType::Branch:
             command_palette_hide();
             if (result.branch) {
+                if (git_merge_in_progress(&g_repo)) {
+                    MessageBoxW(g_main_window,
+                        L"Cannot switch branches while a merge is in progress.\n\n"
+                        L"Continue or Abort the merge first.",
+                        L"Merge in Progress", MB_OK | MB_ICONWARNING);
+                    break;
+                }
                 // Checkout the branch
                 CheckoutOptions opts = {};
                 CheckoutResult res = {};

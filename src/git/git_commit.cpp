@@ -202,9 +202,10 @@ bool git_write_tree_from_index(GitRepository* repo, char* out_tree_sha) {
         return false;
     }
 
+    // Empty index is a valid empty tree (canonical empty-tree object).
     if (index.entry_count == 0) {
         git_index_close_full(&index);
-        return false;  // Empty tree not allowed
+        return git_write_object(repo, GitObjectType::Tree, "", 0, out_tree_sha);
     }
 
     // Git refuses write-tree when the index has unmerged (stage != 0) entries.
@@ -228,6 +229,29 @@ bool git_write_tree_from_index(GitRepository* repo, char* out_tree_sha) {
 
     git_index_close_full(&index);
     return success;
+}
+
+// Build tree from an in-memory flat stage-0 entry list (no index file I/O).
+bool git_write_tree_from_entries(GitRepository* repo, GitIndexEntryFull* entries,
+                                 size_t entry_count, char* out_tree_sha) {
+    if (!repo || !repo->is_valid || !out_tree_sha) return false;
+    if (entry_count == 0) {
+        return git_write_object(repo, GitObjectType::Tree, "", 0, out_tree_sha);
+    }
+    if (!entries) return false;
+
+    for (size_t i = 0; i < entry_count; i++) {
+        if (entries[i].stage != 0) {
+            LOG("git_write_tree_from_entries: unmerged stage present (path=%s stage=%u)",
+                entries[i].path, entries[i].stage);
+            return false;
+        }
+    }
+
+    if (entry_count > 1) {
+        qsort(entries, entry_count, sizeof(GitIndexEntryFull), compare_paths_full);
+    }
+    return build_tree_recursive_range(repo, entries, 0, entry_count, "", 0, out_tree_sha);
 }
 
 // ============================================================================
@@ -417,16 +441,6 @@ bool git_config_load(GitRepository* repo, GitConfig* config) {
 // Commit Creation (Step 7)
 // ============================================================================
 
-// Forward declaration: defined below.
-// author_time: Unix timestamp for the author line, or < 0 to use current time.
-// Committer timestamp is always "now" (matches git commit / commit --amend).
-bool git_commit_create_multi(GitRepository* repo, const char* tree_sha,
-                             const char** parent_shas, size_t parent_count,
-                             const char* author_name, const char* author_email,
-                             const char* committer_name, const char* committer_email,
-                             const char* message, char* out_commit_sha,
-                             int64_t author_time = -1);
-
 // Create a commit object
 // parent_sha can be nullptr or empty for initial commit
 // Returns: true on success, fills out_commit_sha with commit SHA
@@ -613,6 +627,30 @@ bool git_ref_update(GitRepository* repo, const char* ref_name, const char* sha) 
     snprintf(content, sizeof(content), "%s\n", sha);
 
     return write_file_atomic(ref_path, content, strlen(content));
+}
+
+// Compare-and-swap ref update
+bool git_ref_update_cas(GitRepository* repo, const char* ref_name,
+                        const char* expected_old_sha, const char* new_sha) {
+    if (!repo || !repo->is_valid || !ref_name || !new_sha) return false;
+
+    wchar_t git_dir_wide[Git::MAX_PATH_LEN];
+    utf8_to_wide_n(repo->git_dir, git_dir_wide, Git::MAX_PATH_LEN);
+
+    char current[Git::SHA1_HEX_SIZE + 1] = {};
+    bool exists = resolve_ref_sha(git_dir_wide, ref_name, current);
+
+    bool expect_missing = !expected_old_sha || expected_old_sha[0] == '\0' ||
+                          strncmp(expected_old_sha, "0000000000000000000000000000000000000000", 40) == 0;
+
+    if (expect_missing) {
+        if (exists) return false;
+    } else {
+        if (!exists) return false;
+        if (strcmp(current, expected_old_sha) != 0) return false;
+    }
+
+    return git_ref_update(repo, ref_name, new_sha);
 }
 
 // ============================================================================
@@ -2785,6 +2823,16 @@ bool git_stash_clear(GitRepository* repo, StashResult* result) {
 // If amend is true, replace the current HEAD commit
 bool git_commit(GitRepository* repo, const char* message, bool amend) {
     if (!repo || !repo->is_valid || !message || !message[0]) return false;
+
+    // Merge-aware commit: concluding a merge is never --amend
+    if (git_merge_in_progress(repo)) {
+        if (amend) return false;
+        if (!git_merge_apply_complete(repo)) return false;
+        if (git_merge_conflict_count(repo) > 0) return false;
+        MergeResult mr = {};
+        return git_merge_continue(repo, message, &mr) &&
+               mr.outcome == MergeOutcome::CleanMerge;
+    }
 
     // Load config for author/committer info
     GitConfig config = {};
